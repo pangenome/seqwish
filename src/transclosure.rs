@@ -874,15 +874,15 @@ pub fn compute_transitive_closures(
 
         // Build direct position-to-rank lookup table (O(1) per lookup vs Rank9Sel popcount).
         // Indexed by input sequence position, value is the rank (index into q_curr_positions).
-        let rank_table = vec![0u32; input_seq_length];
+        let rank_table = vec![0u64; input_seq_length];
         q_curr_positions
             .par_iter()
             .enumerate()
             .for_each(|(rank, &pos)| {
                 // Safe: each position is unique, so no data race
                 unsafe {
-                    let ptr = rank_table.as_ptr() as *mut u32;
-                    *ptr.add(pos as usize) = rank as u32;
+                    let ptr = rank_table.as_ptr() as *mut u64;
+                    *ptr.add(pos as usize) = rank as u64;
                 }
             });
 
