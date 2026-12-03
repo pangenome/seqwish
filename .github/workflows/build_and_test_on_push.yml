@@ -37,6 +37,8 @@ jobs:
 
       - name: Install cross-compilation tools
         if: matrix.cross
+        env:
+          RUSTFLAGS: ""  # setup-rust-toolchain sets -D warnings, which must not apply to the cross sources
         run: |
           cargo install cross --git https://github.com/cross-rs/cross
 
