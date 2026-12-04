@@ -106,6 +106,77 @@ impl AtomicBitVec {
         let word = self.data[word_index].load(ordering);
         (word & mask) != 0
     }
+
+    /// Sorted half-open runs of set bits, found a word at a time
+    fn runs(&self) -> Vec<(u64, u64)> {
+        const WORDS: usize = 4096;
+        let per_chunk: Vec<Vec<(u64, u64)>> = self
+            .data
+            .par_chunks(WORDS)
+            .enumerate()
+            .map(|(c, words)| {
+                let mut out = Vec::new();
+                for (w, word) in words.iter().enumerate() {
+                    let mut bits = word.load(Ordering::Acquire);
+                    let base = ((c * WORDS + w) * 64) as u64;
+                    while bits != 0 {
+                        let first = bits.trailing_zeros() as u64;
+                        let len = (!(bits >> first)).trailing_zeros() as u64;
+                        push_run(&mut out, base + first, base + first + len);
+                        if first + len >= 64 {
+                            break;
+                        }
+                        bits &= u64::MAX << (first + len);
+                    }
+                }
+                out
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (a, b) in per_chunk.into_iter().flatten() {
+            push_run(&mut out, a, b);
+        }
+        out
+    }
+}
+
+/// Append [a, b), merging it with the previous run when they touch
+fn push_run(runs: &mut Vec<(u64, u64)>, a: u64, b: u64) {
+    match runs.last_mut() {
+        Some(last) if last.1 >= a => last.1 = last.1.max(b),
+        _ => runs.push((a, b)),
+    }
+}
+
+/// Split runs into pieces of bounded length, so that the parallel work is balanced
+fn split_runs(runs: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    const PIECE: u64 = 10_000;
+    runs.iter()
+        .flat_map(|&(a, b)| {
+            (a..b)
+                .step_by(PIECE as usize)
+                .map(move |x| (x, (x + PIECE).min(b)))
+        })
+        .collect()
+}
+
+/// Call f(j, t) for every position j of [a, b) and every position t aligned to it
+fn for_each_aligned<F: FnMut(u64, u64)>(
+    aln_iitree: &AdaptiveTree<u64, PosT>,
+    (a, b): (u64, u64),
+    mut f: F,
+) {
+    aln_iitree
+        .overlap(a, b, |_idx, start, end, target_pos| {
+            let (from, to) = (start.max(a), end.min(b));
+            let mut p = target_pos;
+            incr_pos_by(&mut p, (from - start) as usize);
+            for j in from..to {
+                f(j, offset(p));
+                incr_pos(&mut p);
+            }
+        })
+        .expect("interval tree query failed");
 }
 
 /// Extend a range in the buffer
@@ -230,6 +301,11 @@ pub fn flush_ranges(
     if let Some(e) = err {
         return Err(e);
     }
+    // retain() costs the capacity of the table, which never shrinks by itself:
+    // without this, one deep repeat slows down every later graph base
+    if range_buffer.capacity() > 4 * range_buffer.len() + 64 {
+        range_buffer.shrink_to(2 * range_buffer.len());
+    }
 
     Ok(())
 }
@@ -259,19 +335,6 @@ where
             lambda(Match::new(q, p, v));
         }
     }
-}
-
-/// Find sequences with at least one discovered position in the bitvector.
-fn find_component_sequences(seqidx: &SeqIndex, bv: &AtomicBitVec) -> Vec<usize> {
-    (1..=seqidx.n_seqs())
-        .filter(|&seq_id| {
-            if let Some(off) = seqidx.nth_seq_offset(seq_id) {
-                bv.get(off as usize, Ordering::Relaxed)
-            } else {
-                false
-            }
-        })
-        .collect()
 }
 
 /// Explore overlaps from alignment iitree — discovery only, no ovlp_q collection.
@@ -781,59 +844,46 @@ pub fn compute_transitive_closures(
         let q_curr_bv_final = Arc::try_unwrap(q_curr_bv_shared).unwrap();
 
         // ================================================================
-        // PHASE 1b: Orphan recovery — flood-fill using per-sequence queries
+        // PHASE 1b: Orphan recovery — flood-fill over all alignments
         // ================================================================
         // The spanning tree BFS may miss positions only reachable via non-tree
-        // edges. Query the iitree per-sequence (only sequences with discovered
-        // positions) to find and mark orphans. Converges when no new positions found.
+        // edges. Query the iitree for the positions of the batch, then only for
+        // the positions added in the previous round, until none is added.
         {
             let mut recovery_round = 0u32;
+            let mut frontier = q_curr_bv_final.runs();
             loop {
-                let new_positions = AtomicU64::new(0);
-                // Find sequences with discovered positions
-                let component_seqs = find_component_sequences(&seqidx, &q_curr_bv_final);
-
-                component_seqs.par_iter().for_each(|&seq_id| {
-                    let seq_off = seqidx.nth_seq_offset(seq_id).unwrap();
-                    let seq_len = seqidx.nth_seq_length(seq_id).unwrap();
-                    aln_iitree
-                        .overlap(
-                            seq_off,
-                            seq_off + seq_len,
-                            |_idx, iv_start, iv_end, target_pos| {
-                                if !q_curr_bv_final.get(iv_start as usize, Ordering::Relaxed) {
-                                    return;
-                                }
-                                let mut p = target_pos;
-                                for _ in iv_start..iv_end {
-                                    let t = offset(p) as usize;
-                                    if t < input_seq_length
-                                        && !q_curr_bv_final.get(t, Ordering::Relaxed)
-                                    {
-                                        let was_set =
-                                            q_curr_bv_final.set(t, true, Ordering::AcqRel);
-                                        if !was_set {
-                                            new_positions.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    }
-                                    incr_pos(&mut p);
-                                }
-                            },
-                        )
-                        .ok();
-                });
-                let found = new_positions.load(Ordering::Relaxed);
-                if found == 0 {
+                let mut added: Vec<u64> = split_runs(&frontier)
+                    .par_iter()
+                    .fold(Vec::new, |mut added, &piece| {
+                        for_each_aligned(&aln_iitree, piece, |_j, t| {
+                            let u = t as usize;
+                            if u < input_seq_length
+                                && !q_curr_bv_final.get(u, Ordering::Relaxed)
+                                && !q_curr_bv_final.set(u, true, Ordering::AcqRel)
+                            {
+                                added.push(t);
+                            }
+                        });
+                        added
+                    })
+                    .flatten()
+                    .collect();
+                if added.is_empty() {
                     break;
                 }
                 recovery_round += 1;
                 eprintln!(
-                    "[transclosure] {:.3}s orphan_recovery round {}: {} new positions ({} seqs in component)",
+                    "[transclosure] {:.3}s orphan_recovery round {}: {} new positions",
                     start_time.elapsed().as_secs_f64(),
                     recovery_round,
-                    found,
-                    component_seqs.len(),
+                    added.len(),
                 );
+                added.par_sort_unstable();
+                frontier = Vec::new();
+                for t in added {
+                    push_run(&mut frontier, t, t + 1);
+                }
             }
             if recovery_round > 0 {
                 eprintln!(
@@ -844,27 +894,9 @@ pub fn compute_transitive_closures(
             }
         }
 
-        // Parallelize rank building (like C++ parallel_for for q_curr_bv_vec)
-        // Process in parallel chunks of 100000 positions
-        // Collect only the set bit positions in parallel (no need for full Vec<bool>)
-        let chunk_size = 100000;
-        let num_chunks = (input_seq_length + chunk_size - 1) / chunk_size;
-
-        let q_curr_positions: Vec<u64> = (0..num_chunks)
-            .into_par_iter()
-            .flat_map(|chunk_idx| {
-                let start = chunk_idx * chunk_size;
-                let end = (start + chunk_size).min(input_seq_length);
-                let mut local_positions = Vec::new();
-
-                for pos in start..end {
-                    if q_curr_bv_final.get(pos, Ordering::Acquire) {
-                        local_positions.push(pos as u64);
-                    }
-                }
-                local_positions
-            })
-            .collect();
+        // Positions of the batch, in increasing order
+        let curr_runs = q_curr_bv_final.runs();
+        let q_curr_positions: Vec<u64> = curr_runs.iter().flat_map(|&(a, b)| a..b).collect();
 
         let q_curr_bv_count = q_curr_positions.len();
         if q_curr_bv_count == 0 {
@@ -914,43 +946,23 @@ pub fn compute_transitive_closures(
             );
         }
 
-        let component_seqs = find_component_sequences(&seqidx, &q_curr_bv_final);
-
-        // Single pass: process all intervals via per-sequence iitree queries
-        component_seqs.par_iter().for_each(|&seq_id| {
-            let seq_off = seqidx.nth_seq_offset(seq_id).unwrap();
-            let seq_len = seqidx.nth_seq_length(seq_id).unwrap();
-
-            aln_iitree
-                .overlap(
-                    seq_off,
-                    seq_off + seq_len,
-                    |_idx, start, end, target_pos| {
-                        if !q_curr_bv_ref.get(start as usize, Ordering::Relaxed) {
-                            return;
-                        }
-                        let mut p = target_pos;
-                        for j in start..end {
-                            let t = offset(p) as usize;
-                            if t < input_seq_length
-                                && q_curr_bv_ref.get(j as usize, Ordering::Relaxed)
-                                && q_curr_bv_ref.get(t, Ordering::Relaxed)
-                            {
-                                let j_rank = rank_table[j as usize] as usize;
-                                let p_rank = rank_table[t] as usize;
-                                dsets.unite(j_rank, p_rank);
-                            }
-                            incr_pos(&mut p);
-                        }
-                    },
-                )
-                .ok();
+        // Single pass: unite every position of the batch with the positions aligned to it
+        let pieces = split_runs(&curr_runs);
+        pieces.par_iter().for_each(|&piece| {
+            for_each_aligned(&aln_iitree, piece, |j, t| {
+                let t = t as usize;
+                if t < input_seq_length && q_curr_bv_ref.get(t, Ordering::Relaxed) {
+                    let j_rank = rank_table[j as usize] as usize;
+                    let p_rank = rank_table[t] as usize;
+                    dsets.unite(j_rank, p_rank);
+                }
+            });
         });
 
         eprintln!(
-            "[transclosure] {:.3}s phase2 union-find complete ({} seqs queried)",
+            "[transclosure] {:.3}s phase2 union-find complete ({} runs queried)",
             start_time.elapsed().as_secs_f64(),
-            component_seqs.len(),
+            curr_runs.len(),
         );
 
         if show_progress {
