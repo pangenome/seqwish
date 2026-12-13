@@ -216,17 +216,12 @@ pub mod memory {
                     let i0 = (z.x >> z.k) << z.k;
                     let i1 = std::cmp::min(i0 + (1 << (z.k + 1)) - 1, n);
 
-                    for i in i0..i1 {
-                        if self.intervals[i].start >= query_end {
+                    for (i, iv) in self.intervals.iter().enumerate().take(i1).skip(i0) {
+                        if iv.start >= query_end {
                             break;
                         }
-                        if query_start < self.intervals[i].end {
-                            func(
-                                i,
-                                self.intervals[i].start,
-                                self.intervals[i].end,
-                                self.intervals[i].value,
-                            );
+                        if query_start < iv.end {
+                            func(i, iv.start, iv.end, iv.value);
                         }
                     }
                 } else if z.w == 0 {
