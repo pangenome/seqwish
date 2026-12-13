@@ -675,57 +675,53 @@ pub fn compute_transitive_closures(
                 let seqidx = Arc::clone(&seqidx_clone);
 
                 let pending = Arc::clone(&pending);
-                s.spawn(move || {
-                    loop {
-                        if let Some((pos, match_len)) = todo_out.pop() {
-                            let n = if !is_rev(pos) {
-                                offset(pos)
-                            } else {
-                                offset(pos) - match_len + 1
-                            };
-
-                            explore_overlaps_discovery(
-                                &Match::new(n, n + match_len, pos),
-                                &q_seen_bv_clone,
-                                &q_curr_bv,
-                                &aln_iitree,
-                                &todo_in,
-                                &pending,
-                                &seqidx,
-                                spanning_pairs_ref,
-                            );
-                            pending.fetch_sub(1, Ordering::SeqCst);
-                        } else if pending.load(Ordering::SeqCst) == 0 {
-                            break;
+                s.spawn(move || loop {
+                    if let Some((pos, match_len)) = todo_out.pop() {
+                        let n = if !is_rev(pos) {
+                            offset(pos)
                         } else {
-                            std::thread::yield_now();
-                        }
+                            offset(pos) - match_len + 1
+                        };
+
+                        explore_overlaps_discovery(
+                            &Match::new(n, n + match_len, pos),
+                            &q_seen_bv_clone,
+                            &q_curr_bv,
+                            &aln_iitree,
+                            &todo_in,
+                            &pending,
+                            &seqidx,
+                            spanning_pairs_ref,
+                        );
+                        pending.fetch_sub(1, Ordering::SeqCst);
+                    } else if pending.load(Ordering::SeqCst) == 0 {
+                        break;
+                    } else {
+                        std::thread::yield_now();
                     }
                 });
             }
 
             // Manager task — shuttles todo_in → todo → todo_out (no ovlp_q to drain)
-            s.spawn(move || {
-                loop {
-                    let mut did_work = false;
-                    while let Some(item) = todo_in.pop() {
-                        todo.push_back(item);
+            s.spawn(move || loop {
+                let mut did_work = false;
+                while let Some(item) = todo_in.pop() {
+                    todo.push_back(item);
+                    did_work = true;
+                }
+                while let Some(item) = todo.front().copied() {
+                    if todo_out.push(item).is_ok() {
+                        todo.pop_front();
                         did_work = true;
+                    } else {
+                        break;
                     }
-                    while let Some(item) = todo.front().copied() {
-                        if todo_out.push(item).is_ok() {
-                            todo.pop_front();
-                            did_work = true;
-                        } else {
-                            break;
-                        }
+                }
+                if !did_work {
+                    if pending.load(Ordering::SeqCst) == 0 {
+                        break;
                     }
-                    if !did_work {
-                        if pending.load(Ordering::SeqCst) == 0 {
-                            break;
-                        }
-                        std::thread::yield_now();
-                    }
+                    std::thread::yield_now();
                 }
             });
         });
