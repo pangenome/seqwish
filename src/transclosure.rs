@@ -271,6 +271,7 @@ fn explore_overlaps_discovery(
     curr_bv: &AtomicBitVec,
     aln_iitree: &AdaptiveTree<u64, PosT>,
     todo_in: &RangeAtomicQueue,
+    pending: &AtomicU64,
     seqidx: &SeqIndex,
     spanning_adj: &SpanningTreeAdj,
 ) {
@@ -307,6 +308,7 @@ fn explore_overlaps_discovery(
                 }
                 if !all_set_there {
                     let item = (make_pos_t(offset(s.data), is_rev(s.data)), s.end - s.start);
+                    pending.fetch_add(1, Ordering::SeqCst);
                     while todo_in.push(item).is_err() {
                         std::thread::yield_now();
                     }
@@ -634,7 +636,10 @@ pub fn compute_transitive_closures(
         let todo_in = Arc::new(ArrayQueue::new(131072));
         let todo_out = Arc::new(ArrayQueue::new(131072));
         let mut todo: VecDeque<(PosT, u64)> = VecDeque::new();
-        let active_workers = Arc::new(AtomicU64::new(0));
+        // Ranges queued (todo_out, todo_in, the manager's todo) or being explored.
+        // A worker counts the ranges it queues before it uncounts its own, so the
+        // count reaches 0 only when no work is left anywhere: then all threads stop.
+        let pending = Arc::new(AtomicU64::new(0));
 
         // Seed initial ranges
         for_each_fresh_range(
@@ -645,6 +650,7 @@ pub fn compute_transitive_closures(
                     q_curr_bv.set(j as usize, true, Ordering::Release);
                 }
                 let range = (make_pos_t(b.start, false), b.end - b.start);
+                pending.fetch_add(1, Ordering::SeqCst);
                 if todo_out.push(range).is_err() {
                     todo.push_back(range);
                 }
@@ -668,13 +674,10 @@ pub fn compute_transitive_closures(
                 let q_seen_bv_clone = q_seen_bv.clone();
                 let seqidx = Arc::clone(&seqidx_clone);
 
-                let active_workers_clone = Arc::clone(&active_workers);
+                let pending = Arc::clone(&pending);
                 s.spawn(move || {
-                    let mut empty_count = 0u64;
                     loop {
                         if let Some((pos, match_len)) = todo_out.pop() {
-                            empty_count = 0;
-                            active_workers_clone.fetch_add(1, Ordering::SeqCst);
                             let n = if !is_rev(pos) {
                                 offset(pos)
                             } else {
@@ -687,32 +690,22 @@ pub fn compute_transitive_closures(
                                 &q_curr_bv,
                                 &aln_iitree,
                                 &todo_in,
+                                &pending,
                                 &seqidx,
                                 spanning_pairs_ref,
                             );
-                            active_workers_clone.fetch_sub(1, Ordering::SeqCst);
+                            pending.fetch_sub(1, Ordering::SeqCst);
+                        } else if pending.load(Ordering::SeqCst) == 0 {
+                            break;
                         } else {
                             std::thread::yield_now();
-                            empty_count += 1;
-                            let to_empty = todo_out.is_empty();
-                            let ti_empty = todo_in.is_empty();
-                            let no_active = active_workers_clone.load(Ordering::SeqCst) == 0;
-                            if to_empty && ti_empty && no_active {
-                                if empty_count > 1000 {
-                                    break;
-                                }
-                            } else if !no_active {
-                                empty_count = 0;
-                            }
                         }
                     }
                 });
             }
 
             // Manager task — shuttles todo_in → todo → todo_out (no ovlp_q to drain)
-            let active_workers_mgr = Arc::clone(&active_workers);
             s.spawn(move || {
-                let mut empty_count = 0;
                 loop {
                     let mut did_work = false;
                     while let Some(item) = todo_in.pop() {
@@ -727,23 +720,11 @@ pub fn compute_transitive_closures(
                             break;
                         }
                     }
-                    if did_work {
-                        empty_count = 0;
-                    } else {
-                        std::thread::yield_now();
-                        empty_count += 1;
-                        let no_active = active_workers_mgr.load(Ordering::SeqCst) == 0;
-                        if empty_count > 1000
-                            && todo.is_empty()
-                            && todo_in.is_empty()
-                            && todo_out.is_empty()
-                            && no_active
-                        {
+                    if !did_work {
+                        if pending.load(Ordering::SeqCst) == 0 {
                             break;
                         }
-                        if !no_active {
-                            empty_count = 0;
-                        }
+                        std::thread::yield_now();
                     }
                 }
             });
